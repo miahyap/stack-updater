@@ -111,9 +111,17 @@ case $1 in
       fi
       printf '%s\\n' "$line"
     else
-      echo 'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"basic","username":"controlserver","password":"pw"}'
+      cat "$STUB/gluetun_env" 2>/dev/null \\
+        || echo 'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"basic","username":"controlserver","password":"pw"}'
     fi ;;
-  image) k=$(key "$5"); [ -f "$STUB/ref/$k" ] || exit 1; cat "$STUB/ref/$k" ;;
+  image)
+    k=$(key "$5")
+    case $4 in
+      *org.opencontainers.image.version*)
+        # The version label of an image, per image id (empty when it has none).
+        cat "$STUB/label/$k" 2>/dev/null; exit 0 ;;
+    esac
+    [ -f "$STUB/ref/$k" ] || exit 1; cat "$STUB/ref/$k" ;;
   tag)
     case $2 in sha256:*) id=$2 ;; *) id=$(cat "$STUB/ref/$(key "$2")") ;; esac
     echo "$id" >"$STUB/ref/$(key "$3")" ;;
@@ -140,16 +148,56 @@ exit 0
 `,
   // The checks: what each endpoint answers depends on the image its service
   // runs, so a broken image shows up only once it's running. And the
-  // registries' tag lists, two pages where tags/<repo>.2 exists.
+  // registries' tag lists, two pages where tags/<repo>.2 exists. Every call's
+  // argv is recorded: a credential must never appear in it. The gluetun
+  // control-server endpoints only answer a request that carries the right
+  // user in a -K config on stdin; the proxy target answers 407 unless the
+  // -K config carries gluetun's proxy-user (or the gluetun image running is
+  // marked proxyopen, answering everything).
   curl: `#!/bin/sh
-url=; data=; headers=; prev=
-for a; do
-  case $prev in --data-binary) data=$a ;; -D) headers=$a ;; esac
-  case $a in http*) url=$a ;; esac
-  prev=$a
+echo "$*" >>"$STUB/curl_argv"
+url=; data=; headers=; conf=; pxurl=; wcode=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -K) shift; conf=$1 ;;
+    -x) shift; pxurl=$1 ;;
+    -w) shift; wcode=$1 ;;
+    -D) shift; headers=$1 ;;
+    --data-binary) shift; data=$1 ;;
+    http*) url=$1 ;;
+  esac
+  shift
 done
 [ -n "$headers" ] && : >"$headers"
+cfgtext=
+[ "$conf" = - ] && cfgtext=$(cat)
+cfg_user=$(printf '%s\\n' "$cfgtext" | sed -nE 's/^user *= *"(.*)"$/\\1/p' | head -1)
+cfg_proxy=$(printf '%s\\n' "$cfgtext" | sed -nE 's/^proxy-user *= *"(.*)"$/\\1/p' | head -1)
+genv=$(cat "$STUB/gluetun_env" 2>/dev/null)
+[ -n "$genv" ] || genv='HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"basic","username":"controlserver","password":"pw"}'
+gpass=$(printf '%s\\n' "$genv" | sed -nE 's/^HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE=.*"password" *: *"([^"]*)".*/\\1/p' | head -1)
 broken() { f="$STUB/broken/$(cut -f1 "$STUB/c/$1" 2>/dev/null)"; [ -f "$f" ] && grep -qx "$2" "$f"; }
+if [ -n "$pxurl" ] && [ "$url" = "\${PROXY_TARGET:-}" ]; then
+  pu=$(printf '%s\\n' "$genv" | sed -n 's/^HTTPPROXY_USER=//p' | head -1)
+  pp=$(printf '%s\\n' "$genv" | sed -n 's/^HTTPPROXY_PASSWORD=//p' | head -1)
+  code=407
+  broken gluetun proxyopen && code=200
+  [ -n "$cfg_proxy" ] && [ "$cfg_proxy" = "$pu:$pp" ] && code=200
+  # As real curl reports it (measured 2026-12-06 against gluetun): an https
+  # target goes through CONNECT, whose answer is %{http_connect}, and a
+  # refused CONNECT leaves %{http_code} at 000; an http target's answer is
+  # %{http_code}, with %{http_connect} 000.
+  case $url in
+    https:*) hc=$code; [ "$code" = 200 ] || hc=000; hx=$code ;;
+    *) hc=$code; hx=000 ;;
+  esac
+  if [ -n "$wcode" ]; then
+    printf '%s' "$wcode" | sed -e "s/%{http_code}/$hc/g" -e "s/%{http_connect}/$hx/g"
+    exit 0
+  fi
+  [ "$code" = 200 ] || exit 22
+  exit 0
+fi
 case $url in
   */api/v2/alerts) printf '%s\\n' "$data" >>"$STUB/alerts" ;;
   */token\\?*) echo '{"token":"anonymous"}' ;;
@@ -163,9 +211,13 @@ case $url in
       *) [ -f "$f.2" ] && printf 'Link: </v2/%s/tags/list?n=1000&last=x>; rel="next"\\r\\n' "$name" >"$headers" ;;
     esac
     jq -Rn '{tags: [inputs | select(. != "")]}' "$f" ;;
-  */v1/vpn/status) broken gluetun api && exit 22; echo '{"status":"running"}' ;;
+  */v1/vpn/status)
+    broken gluetun api && exit 22
+    [ "$cfg_user" = "controlserver:$gpass" ] || exit 22
+    echo '{"status":"running"}' ;;
   */v1/vpn/settings)
     broken gluetun api && exit 22
+    [ "$cfg_user" = "controlserver:$gpass" ] || exit 22
     broken gluetun settings && { echo '{"vpn":{"provider":{}}}'; exit 0; }
     echo '{"type":"wireguard","provider":{"name":"example-vpn","server_selection":{"regions":[]}},"wireguard":{"private_key":"PRIVATE-KEY"}}' ;;
   */search*)
@@ -179,7 +231,10 @@ case $url in
       exit 0
     fi
     echo '{"results":[{"url":"https://a.example"}],"unresponsive_engines":[]}' ;;
-  */api/version) broken windmill api && exit 22; echo "CE v1.846.0" ;;
+  */api/version)
+    broken windmill api && exit 22
+    [ -f "$STUB/windmill_api_version" ] && { cat "$STUB/windmill_api_version"; exit 0; }
+    echo "CE v1.846.0" ;;
   */-/healthy) broken alertmanager api && exit 22; echo OK ;;
   */down) exit 22 ;;
 esac
@@ -278,6 +333,12 @@ interface Setup {
   refs?: Record<string, string>;
   /** More containers, name → image id: another stack's. */
   others?: Record<string, string>;
+  /** gluetun's env as `docker inspect` prints it (the check reads its logins from here). */
+  gluetunEnv?: string;
+  /** What Windmill's /api/version answers. */
+  windmillApi?: string;
+  /** The org.opencontainers.image.version label on the windmill image running at the start. */
+  windmillLabel?: string;
 }
 
 let dirs: string[] = [];
@@ -362,6 +423,13 @@ function stub(setup: Setup) {
   for (const [name, image] of Object.entries(setup.others ?? {})) {
     writeFileSync(join(dir, "c", name), `${image}\trunning\t\t0\t0\n`);
   }
+  if (setup.gluetunEnv !== undefined) writeFileSync(join(dir, "gluetun_env"), setup.gluetunEnv);
+  if (setup.windmillApi !== undefined)
+    writeFileSync(join(dir, "windmill_api_version"), setup.windmillApi + "\n");
+  if (setup.windmillLabel !== undefined) {
+    mkdirSync(join(dir, "label"), { recursive: true });
+    writeFileSync(join(dir, "label", key(id("windmill", 1))), setup.windmillLabel + "\n");
+  }
   (setup.oldDumps ?? []).forEach((name, i) => {
     const f = join(dir, "backups", name);
     writeFileSync(f, "");
@@ -410,6 +478,7 @@ function run(
   const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
   const lines = (f: string) => read(f).trim().split("\n").filter(Boolean);
   const calls = lines("calls");
+  const curlArgv = lines("curl_argv");
   const envNow = read(".env");
   return {
     status: res.status,
@@ -454,6 +523,8 @@ function run(
     ran: lines("data/images"),
     /** The refs `docker rmi` was given. */
     rmis: calls.filter((c) => c.startsWith("rmi ")).map((c) => c.slice(4)),
+    /** Every curl invocation's argv (a credential must never be in it). */
+    curlArgv,
     /** Whether a ref is still tagged locally. */
     tagged: (ref: string) => existsSync(join(dir, "ref", key(ref))),
   };
@@ -846,6 +917,22 @@ describe("update.sh", () => {
     expect(newer.running("gluetun")).toBe(id("gluetun", 2));
   });
 
+  it("keeps the control-server password off curl's command line", () => {
+    // The original symptom: `curl -u controlserver:<pw>` leaves the password
+    // in argv, where docker top and /proc show it. The stubbed control
+    // server only answers a request that carries the right user in a -K
+    // config on stdin, so a check that dropped the credential fails too.
+    const PW = "control-pw-must-not-leak";
+    const r = run("check", {
+      gluetunEnv:
+        'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"basic","username":"controlserver","password":"' +
+        PW +
+        '"}\n',
+    });
+    expect(r.status).toBe(0);
+    for (const a of r.curlArgv) expect(a).not.toContain(PW);
+  });
+
   describe("Windmill", () => {
     it("dumps its database before a new Windmill starts on it", () => {
       const r = run("now", { newer: ["windmill"] });
@@ -858,6 +945,25 @@ describe("update.sh", () => {
         expect.stringMatching(/^windmill-\d{8}-\d{6}-CE-v1\.846\.0\.dump$/),
       ]);
       // And the Windmill that wrote it, under a tag the next run won't move.
+      const stamp = r.dumps[0]!.split("-").slice(1, 3).join("-");
+      expect(r.calls).toContain(`tag ${id("windmill", 1)} demo-rollback/windmill:${stamp}`);
+    });
+
+    it("names a dump with the running image's version label when /api/version lost the version", () => {
+      // The original symptom: Windmill 1.898.1's /api/version answers just
+      // "CE", so the dump was named windmill-<stamp>-CE.dump and the restore
+      // runbook — start the Windmill version in the dump's name — had
+      // nothing to go on. The image's OCI label still carries the version.
+      const r = run("now", {
+        newer: ["windmill"],
+        windmillApi: "CE",
+        windmillLabel: "1.898.1",
+      });
+      expect(r.status).toBe(0);
+      expect(r.dumps).toEqual([
+        expect.stringMatching(/^windmill-\d{8}-\d{6}-CE-v1\.898\.1\.dump$/),
+      ]);
+      // dump_image()'s stamp parsing still works on the name.
       const stamp = r.dumps[0]!.split("-").slice(1, 3).join("-");
       expect(r.calls).toContain(`tag ${id("windmill", 1)} demo-rollback/windmill:${stamp}`);
     });
@@ -912,6 +1018,81 @@ describe("update.sh", () => {
       expect(r.tag("searxng")).toBe(id("searxng", 1));
       expect(r.tag("windmill")).toBe(id("windmill", 2));
       expect(r.held).toEqual([`searxng\t${id("searxng", 2)}`]);
+    });
+  });
+
+  describe("the proxy check", () => {
+    // The original symptom: gluetun turns HTTP proxy authentication off
+    // entirely when HTTPPROXY_USER is empty, and it follows its master
+    // branch nightly: a build that renamed those variables would serve the
+    // LAN open with every other check green.
+    const PW = "proxy-pw-must-not-leak";
+    const GENV =
+      'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"basic","username":"controlserver","password":"pw"}\n' +
+      "HTTPPROXY_USER=proxyuser\n" +
+      `HTTPPROXY_PASSWORD=${PW}\n`;
+    const PROXY = {
+      CHECKS: "gluetun search windmill alertmanager proxy",
+      PROXY_URL: "http://127.0.0.1:8888",
+      PROXY_TARGET: "http://proxy.test/",
+    };
+
+    it("fails an update and rolls it back when the proxy answers without a login", () => {
+      // A gluetun build that lost the proxy's login serves the LAN open.
+      const r = run(
+        "now",
+        { newer: ["gluetun"], broken: { [id("gluetun", 2)]: "proxyopen" }, gluetunEnv: GENV },
+        PROXY,
+      );
+      expect(r.status).toBe(0);
+      expect(r.tag("gluetun")).toBe(id("gluetun", 1));
+      expect(r.held).toEqual([`gluetun\t${id("gluetun", 2)}`]);
+      expect(r.alerts.map((a) => a.is)).toEqual(["stack-update:raise"]);
+      expect(r.alerts[0]!.summary).toContain(
+        "gluetun's HTTP proxy doesn't ask for a login (answered 200)",
+      );
+    });
+
+    // https is PROXY_TARGET's default. The first version of this check read
+    // only %{http_code}, which a refused CONNECT leaves at 000: it would have
+    // failed a healthy proxy every night and rolled gluetun back.
+    it.each(["http://proxy.test/", "https://proxy.test/"])(
+      "passes when the proxy asks for a login and carries one (%s)",
+      (target) => {
+        const r = run("check", { gluetunEnv: GENV }, { ...PROXY, PROXY_TARGET: target });
+        expect(r.out).not.toContain("proxy");
+        expect(r.status).toBe(0);
+      },
+    );
+
+    it("fails an open proxy behind an https target too", () => {
+      const r = run(
+        "check",
+        { broken: { [id("gluetun", 1)]: "proxyopen" }, gluetunEnv: GENV },
+        { ...PROXY, PROXY_TARGET: "https://proxy.test/" },
+      );
+      expect(r.status).toBe(1);
+      expect(r.out).toContain("gluetun's HTTP proxy doesn't ask for a login (answered 200)");
+    });
+
+    it("fails with a clear line when it's listed but PROXY_URL isn't set", () => {
+      const r = run("check", {}, { ...PROXY, PROXY_URL: "" });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain("PROXY_URL isn't set");
+    });
+
+    it("keeps the proxy login off curl's command line", () => {
+      // The stub only answers the authenticated request through a -K config
+      // on stdin, so the passing status proves the login arrived.
+      const r = run("check", { gluetunEnv: GENV }, PROXY);
+      expect(r.status).toBe(0);
+      for (const a of r.curlArgv) expect(a).not.toContain(PW);
+    });
+
+    it("makes no proxy request when it isn't listed in CHECKS", () => {
+      const r = run("check", {}, { ...PROXY, CHECKS: "gluetun search windmill alertmanager" });
+      expect(r.status).toBe(0);
+      expect(r.curlArgv.filter((a) => a.includes("-x "))).toEqual([]);
     });
   });
 

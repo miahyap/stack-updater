@@ -182,6 +182,7 @@ the other's containers as changed.
 | `SETTLE` | `60` | Seconds a service must stay up after the `up` |
 | `WAIT_TIMEOUT` | `600` | Seconds `up --wait` may take |
 | `CM_LOCK_DIR`, `CM_LOCK_WAIT` | —, `600` | Compose Manager's lock folder, and how long to wait for it before skipping a run |
+| `PROXY_URL`, `PROXY_TARGET` | —, `https://example.com/` | For the `proxy` check: gluetun's HTTP proxy as clients reach it, and the URL to fetch through it |
 | `DATA_DIR` | `/data` | Where it keeps held images and the last images run |
 | `ALERTMANAGER_URL` | — | Alertmanager's base URL; unset, nothing is sent |
 | `ALERT_SENDER` | `stack-updater` | The `sender` label on its alerts |
@@ -197,10 +198,14 @@ run only when named. They're optional:
 | `search` | A [SearXNG](https://docs.searxng.org) search answers in its JSON API. Engines refusing the VPN exit isn't a failure; every engine failing to connect is | `SEARXNG_URL`, `SEARCH_TRIES`, `SEARCH_WAIT` |
 | `windmill` | [Windmill](https://www.windmill.dev) answers `/api/version` | `WINDMILL_URL` |
 | `alertmanager` | Alertmanager answers `/-/healthy` | `ALERTMANAGER_URL` |
+| `proxy` | gluetun's published HTTP proxy still asks for a login (a request without one gets 407) and carries a request with the login from gluetun's own env. gluetun turns proxy auth off when its user is empty, and a build renaming those variables would serve the LAN open with every other check green. The login is read from gluetun's env and never appears on a command line, a log or an alert | `PROXY_URL`, `PROXY_TARGET`, `GLUETUN_CONTAINER` |
 
 **A service named `windmill`** gets its database dumped before a new image
 starts on it: `pg_dump` in a `PG_IMAGE` container, into `BACKUP_DIR` (a host
-path, mounted at the same path) as `windmill-<date>-<time>-<version>.dump`,
+path, mounted at the same path) as
+`windmill-<date>-<time>-<version>.dump` — the version from the running
+image's `org.opencontainers.image.version` label, falling back to what
+`/api/version` answers (newer Windmill answers just `CE`, no version) —
 and the running image is tagged `<project>-rollback/windmill:<date>-<time>`,
 since restoring a dump needs the version that wrote it. The newest
 `BACKUP_KEEP` (3) dumps and their images are kept. The database URL

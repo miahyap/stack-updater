@@ -25,7 +25,7 @@
 #      one without a network;
 #   5. checks that the stack still works, as its clients use it: every service
 #      running and staying up, the $CHECK_URLS answering, and the built-in
-#      $CHECKS (gluetun, search, windmill, alertmanager) passing;
+#      $CHECKS (gluetun, search, windmill, alertmanager, proxy) passing;
 #   6. if a check fails, puts every updated service's previous image (or
 #      release tag) back, holds the new ones, and checks again. A service in
 #      $NO_ROLLBACK isn't put back: it migrates a database on start, which its
@@ -67,7 +67,7 @@ UPDATE_EVERY=${UPDATE_EVERY:-}
 # being the .env variable holding its tag. Empty: none.
 RELEASES=${RELEASES:-}
 # Built-in checks beyond every service running, by name (gluetun, search,
-# windmill, alertmanager). Empty: none.
+# windmill, alertmanager, proxy). Empty: none.
 CHECKS=${CHECKS:-}
 # Plain HTTP checks, "name=url ...": each must answer 2xx.
 CHECK_URLS=${CHECK_URLS:-}
@@ -101,6 +101,11 @@ PG_IMAGE=${PG_IMAGE:-postgres:alpine}
 WINDMILL_DATABASE_URL=${WINDMILL_DATABASE_URL:-}
 GLUETUN_CONTAINER=${GLUETUN_CONTAINER:-gluetun}
 GLUETUN_API=${GLUETUN_API:-http://127.0.0.1:8001}
+# The `proxy` check: gluetun's published HTTP proxy as clients reach it, and
+# the URL to fetch through it. Its login (HTTPPROXY_USER, HTTPPROXY_PASSWORD)
+# is read from gluetun's own env and never leaves this process.
+PROXY_URL=${PROXY_URL:-}
+PROXY_TARGET=${PROXY_TARGET:-https://example.com/}
 SEARXNG_URL=${SEARXNG_URL:-http://127.0.0.1:8083}
 WINDMILL_URL=${WINDMILL_URL:-http://127.0.0.1:8000}
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-600}
@@ -231,14 +236,45 @@ newest_release() { # <repository>
   printf '%s\n' "$tags" | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1
 }
 
+# gluetun's environment, read from its container so its credentials aren't
+# stored here.
+gluetun_env() {
+  docker inspect "$GLUETUN_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}'
+}
+
 # gluetun's control-server password, read from its own env so it isn't stored here.
 password() {
-  docker inspect "$GLUETUN_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' \
-    | sed -n 's/^HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE=//p' \
+  gluetun_env | sed -n 's/^HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE=//p' \
     | sed -E 's/.*"password" *: *"([^"]*)".*/\1/'
 }
 
+# One line of curl config: <option> = "<value>", with \ and " escaped for
+# curl's config format. Credentials reach curl through a config on stdin
+# (-K -), not its command line, where docker top and /proc would show them.
+curl_cfg() { # <option> <value>
+  printf '%s = "%s"\n' "$1" "$(printf '%s' "$2" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
 windmill_version() { curl -fsS -m 10 "$WINDMILL_URL/api/version" 2>/dev/null; }
+
+# The version the running windmill container's image carries in its OCI label.
+windmill_image_version() {
+  id=$(field "$(container windmill)" 1)
+  [ -n "$id" ] || return 0
+  docker image inspect -f '{{ with .Config.Labels }}{{ index . "org.opencontainers.image.version" }}{{ end }}' "$id" 2>/dev/null
+}
+
+# The version part of a dump's name. Windmill 1.898.x's /api/version answers
+# just "CE", so the version comes from the image's label; /api/version's own
+# answer (which used to carry it, "CE v1.895.1") is the fallback.
+windmill_dump_version() {
+  api=$(windmill_version | tr -c 'A-Za-z0-9.\n' '-' | head -1)
+  case $api in *[0-9]*) printf '%s' "$api"; return ;; esac
+  label=$(windmill_image_version | tr -c 'A-Za-z0-9.\n' '-' | head -1)
+  [ -n "$label" ] || { printf '%s' "$api"; return; }
+  [ -n "$api" ] && printf '%s-' "$api"
+  printf 'v%s' "$label"
+}
 
 # The image that wrote a dump, kept under a tag named for it:
 # windmill-<stamp>-<version>.dump -> <project>-rollback/windmill:<stamp>.
@@ -255,7 +291,7 @@ dump_image() { # <dump file>
 backup_windmill() {
   [ -n "$BACKUP_DIR" ] && [ -n "$WINDMILL_DATABASE_URL" ] || { log "no BACKUP_DIR or WINDMILL_DATABASE_URL"; return 1; }
   mkdir -p "$BACKUP_DIR"
-  version=$(windmill_version | tr -c 'A-Za-z0-9.\n' '-' | head -1)
+  version=$(windmill_dump_version)
   file="windmill-$(date '+%Y%m%d-%H%M%S')-${version:-unknown}.dump"
   # pg_dump must be at least as new as the server, and nothing else keeps this
   # image current: pull it first (a failed pull dumps with what's here).
@@ -294,15 +330,23 @@ check_running() { # <service> [restarts before]
 check_gluetun() {
   pw=$(password)
   [ -n "$pw" ] || { echo "gluetun has no control-server password"; return 1; }
-  status=$(curl -fsS -m 10 -u "controlserver:$pw" "$GLUETUN_API/v1/vpn/status" 2>/dev/null) \
+  status=$(control_get "$pw" /v1/vpn/status) \
     || { echo "gluetun's control server doesn't answer"; return 1; }
   [ "$(printf '%s' "$status" | jq -r '.status // empty' 2>/dev/null)" = running ] \
     || { echo "gluetun's VPN isn't running ($status)"; return 1; }
   # Parsed here and never printed: the settings hold the VPN keys.
-  curl -fsS -m 10 -u "controlserver:$pw" "$GLUETUN_API/v1/vpn/settings" 2>/dev/null \
+  control_get "$pw" /v1/vpn/settings \
     | jq -e '(.provider.name | type == "string") and (.type | type == "string")
         and (.provider.server_selection | type == "object" and has("regions"))' >/dev/null 2>&1 \
     || { echo "gluetun's /v1/vpn/settings no longer has provider.name, type and provider.server_selection.regions"; return 1; }
+}
+
+# GET from gluetun's control server. The password goes to curl in a config on
+# stdin, never on its command line.
+control_get() { # <password> <path>
+  curl -fsS -m 10 -K - "$GLUETUN_API$2" 2>/dev/null <<EOF
+$(curl_cfg user "controlserver:$1")
+EOF
 }
 
 # A search answers, in the JSON clients read. Engines refusing the VPN exit
@@ -338,6 +382,33 @@ check_windmill() {
   windmill_version >/dev/null || { echo "Windmill doesn't answer /api/version"; return 1; }
 }
 
+# gluetun's published HTTP proxy still asks for a login. gluetun turns
+# authentication off entirely when HTTPPROXY_USER is empty, and a build that
+# renamed those variables would serve the LAN open with every other check
+# green. The login is read from gluetun's own env and given to curl on stdin.
+check_proxy() {
+  [ -n "$PROXY_URL" ] || { echo "proxy check: PROXY_URL isn't set (gluetun's HTTP proxy URL)"; return 1; }
+  # An https target goes through CONNECT, whose answer curl reports as
+  # %{http_connect}, leaving %{http_code} at 000; an http target's answer is
+  # %{http_code}. Take whichever the proxy gave.
+  codes=$(curl -x "$PROXY_URL" -s -o /dev/null -w '%{http_code} %{http_connect}' -m 10 "$PROXY_TARGET" 2>/dev/null)
+  set -- $codes
+  got=${1:-}
+  [ "$got" = 000 ] && got=${2:-000}
+  [ "$got" = 407 ] || { echo "gluetun's HTTP proxy doesn't ask for a login (answered ${got:-nothing})"; return 1; }
+  user=$(gluetun_env | sed -n 's/^HTTPPROXY_USER=//p' | head -1)
+  [ -n "$user" ] || { echo "gluetun's HTTP proxy has no login set"; return 1; }
+  ppw=$(gluetun_env | sed -n 's/^HTTPPROXY_PASSWORD=//p' | head -1)
+  if curl -fsS -m 10 -x "$PROXY_URL" -K - "$PROXY_TARGET" >/dev/null 2>&1 <<EOF
+$(curl_cfg proxy-user "$user:$ppw")
+EOF
+  then
+    return 0
+  fi
+  echo "gluetun's HTTP proxy doesn't carry a request with its login"
+  return 1
+}
+
 # Where the alerts go: an update that breaks it would silence the rest.
 check_alertmanager() {
   [ -n "${ALERTMANAGER_URL:-}" ] || return 0
@@ -363,6 +434,7 @@ check_stack() {
       search) check_search ;;
       windmill) check_windmill ;;
       alertmanager) check_alertmanager ;;
+      proxy) check_proxy ;;
       *) echo "unknown check: $c" ;;
     esac
   done
