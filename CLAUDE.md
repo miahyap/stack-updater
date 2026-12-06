@@ -8,9 +8,10 @@ tests.
 
 ## Never print secrets
 
-It reads gluetun's control-server password from gluetun's env, and gets a
-database URL for the Windmill dump. Neither may reach a log, a command line
-(`docker ps` shows it) or an alert.
+It reads gluetun's control-server password and its HTTP proxy's login
+(`HTTPPROXY_USER`, `HTTPPROXY_PASSWORD`) from gluetun's env, and gets a
+database URL for the Windmill dump. None of them may reach a log, a command
+line (`docker ps` shows it) or an alert.
 
 ## Fixing bugs — always add a regression test
 
