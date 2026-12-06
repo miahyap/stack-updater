@@ -183,7 +183,7 @@ if [ -n "$pxurl" ] && [ "$url" = "\${PROXY_TARGET:-}" ]; then
   code=407
   broken gluetun proxyopen && code=200
   [ -n "$cfg_proxy" ] && [ "$cfg_proxy" = "$pu:$pp" ] && code=200
-  # As real curl reports it (measured 2026-12-06 against gluetun): an https
+  # As real curl reports it (measured against gluetun): an https
   # target goes through CONNECT, whose answer is %{http_connect}, and a
   # refused CONNECT leaves %{http_code} at 000; an http target's answer is
   # %{http_code}, with %{http_connect} 000.
